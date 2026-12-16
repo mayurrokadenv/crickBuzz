@@ -1,7 +1,5 @@
 import axios from "axios";
 
-const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || "/api";
-
 export interface SportRole {
   roleId: string;
   roleName: string;
@@ -22,11 +20,13 @@ export interface Fixture {
   awayTeamId: string;
   awayTeamName: string;
   sport: string;
+  sportId?: string;
   scheduledAtUtc: string;
   status: string;
   homeScore: number;
   homeWickets: number;
   homeOvers?: string;
+  totalOvers?: string;
   awayScore: number;
   awayWickets: number;
   awayOvers?: string;
@@ -34,43 +34,34 @@ export interface Fixture {
   battingTeamId: string;
 }
 
-const api = axios.create({
-  baseURL: API_BASE_URL,
-  headers: {
-    Accept: "*/*",
-  },
-});
+const api = axios.create({ baseURL: import.meta.env.VITE_API_BASE_URL || "/api" });
 
 export const sportService = {
   getSports: async (): Promise<Sport[]> => {
-    const response = await api.get<Sport[]>("/sports");
-    return response.data;
+    return (await api.get<Sport[]>("/sports")).data;
   },
 };
 
-export const fixtureService = {
-  getLiveFixtures: async (): Promise<Fixture[]> => {
-    const response = await api.get<Fixture[]>("/fixtures/all");
-    return response.data;
-  },
-  async updateFixture(
-    id: string,
-    status: number,
-    phase: number,
-    scheduledAtUtc: string,
-    battingTeamId: string | null,
-    winningTeamId?: string | null, // NEW
-  ): Promise<Fixture> {
-    const response = await api.patch(`fixtures/${id}`, {
-      status,
-      phase,
-      scheduledAtUtc,
-      battingTeamId,
-      winningTeamId,
-    });
-    console.log("Response from server==================:", response.config.url, response.status, response.statusText);
+export interface CreateFixtureRequest {
+  homeTeamId: string;
+  awayTeamId: string;
+  scheduledAtUtc?: string;
+  totalOvers?: string;
+  seriesId?: string | null;
+}
 
-    return response.data;
+export const fixtureService = {
+  async getLiveFixtures(): Promise<Fixture[]> {
+    return (await api.get<Fixture[]>("/fixtures/all")).data;
+  },
+  async createFixture(request: CreateFixtureRequest): Promise<void> {
+    await api.post("/fixtures", request);
+  },
+  async updateFixture(id: string, status: number, phase: number, scheduledAtUtc: string,
+    battingTeamId: string | null, winningTeamId?: string | null): Promise<Fixture> {
+    return (await api.patch<Fixture>(`/fixtures/${id}`, {
+      status, phase, scheduledAtUtc, battingTeamId, winningTeamId,
+    })).data;
   },
   async deleteFixture(id: string): Promise<void> {
     await api.delete(`/fixtures/${id}`);

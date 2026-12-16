@@ -1,12 +1,14 @@
 import { useEffect, useState } from "react";
+import { isAxiosError } from "axios";
 import type { ChangeEvent, FormEvent } from "react";
 import "./FixtureForm.css";
 
-import { getTeams, type Team } from "../../services/TeamService";
-import { sportService, type Sport } from "../../services/fixturesservice";
+import { getTeams, type Team, type TeamFormat } from "../../services/TeamService";
+import { fixtureService, sportService, type Sport } from "../../services/fixturesservice";
 import { showError, showSuccess } from "../../services/common/AlertService";
-import { getSeries as fetchSeries } from "../../services/SeriesService";
+import { getSeries as fetchSeries } from "../../services/SeriesApi";
 import { useFixtureFeed } from "../../hooks/useFixtureFeed";
+import { useLocation } from "react-router-dom";
 
 // Define Series interface based on your API response
 interface Series {
@@ -14,6 +16,10 @@ interface Series {
     name: string;
     sportId: string;
     sportName: string;
+    format?: TeamFormat | null;
+    startDate?: string | null;
+    endDate?: string | null;
+    bracket?: { isComplete: boolean } | null;
     teams: {
         teamId: string;
         teamName: string;
@@ -35,11 +41,13 @@ interface FixtureFormProps {
 
 function FixtureForm({ onSaved }: FixtureFormProps) {
 
+    const location = useLocation();
     const { fixturesById, createdFixtures, updatedFixtures, connectionState } = useFixtureFeed();
 
     const [sports, setSports] = useState<Sport[]>([]);
     const [series, setSeries] = useState<Series[]>([]); // Added series state
     const [loading, setLoading] = useState(true);
+    const [isSubmitting, setIsSubmitting] = useState(false);
     const [sportswiseteams, setTeams] = useState<Team[]>([]);
 
     const now = new Date();
@@ -99,25 +107,43 @@ function FixtureForm({ onSaved }: FixtureFormProps) {
 
     // Filter series based on selected sport
     const filteredSeries = series.filter(s => s.sportId === selectedSport?.id);
+    const selectedSeries = series.find((item) => item.id === fixture.seriesId);
+    const isSeriesComplete = selectedSeries?.bracket?.isComplete === true;
+    const isAddingNewSeriesTeam = Boolean(
+        selectedSeries &&
+        [fixture.home, fixture.away].some(
+            (teamId) =>
+                teamId &&
+                !selectedSeries.teams.some((team) => team.teamId === teamId),
+        ),
+    );
+    const rebuildsSeriesSchedule = Boolean(
+        isAddingNewSeriesTeam && selectedSeries?.startDate && selectedSeries?.endDate,
+    );
 
-    // Determine which teams to show based on whether a series is selected
-    let filteredTeams: { id: string; teamName: string }[] = [];
+    useEffect(() => {
+        const requestedSeriesId = new URLSearchParams(location.search).get("seriesId");
+        if (!requestedSeriesId || !sports.length || !series.length) return;
 
-    if (fixture.seriesId) {
-        const selectedSeries = series.find(s => s.id === fixture.seriesId);
-        if (selectedSeries) {
-            // Map series teams to the format expected by the dropdown
-            filteredTeams = selectedSeries.teams.map(t => ({ 
-                id: t.teamId, 
-                teamName: t.teamName 
-            }));
-        }
-    } else {
-        // Default behavior: show all teams for the selected sport
-        filteredTeams = sportswiseteams.filter(
-            (team) => team.sportId === selectedSport?.id
-        );
-    }
+        const requestedSeries = series.find((item) => item.id === requestedSeriesId);
+        if (!requestedSeries) return;
+
+        const sportName =
+            sports.find((sport) => sport.id === requestedSeries.sportId)?.name ??
+            requestedSeries.sportName;
+        setFixture((current) => ({
+            ...current,
+            sport: sportName,
+            seriesId: requestedSeries.id,
+            home: "",
+            away: "",
+        }));
+    }, [location.search, series, sports]);
+
+    const filteredTeams = sportswiseteams.filter(
+        (team) => team.sportId === selectedSport?.id &&
+            (!selectedSeries?.format || team.format === selectedSeries.format)
+    );
 
     // Check if the selected sport is cricket (or any sport that needs overs)
     const isCricket = fixture.sport?.toLowerCase() === "cricket";
@@ -168,6 +194,11 @@ function FixtureForm({ onSaved }: FixtureFormProps) {
 
     const handleSubmit = async (e: FormEvent<HTMLFormElement>) => {
         e.preventDefault();
+        if (isSubmitting) return;
+        if (isSeriesComplete) {
+            showError("Series completed", "The series is complete. Its teams and schedule are locked.");
+            return;
+        }
 
         if (!fixture.home) {
             showError("Validation Error", "Please select the home team.");
@@ -184,24 +215,23 @@ function FixtureForm({ onSaved }: FixtureFormProps) {
             return;
         }
 
-        if (!fixture.scheduledAtUtc) {
-            showError("Validation Error", "Please select a scheduled date and time.");
-            return;
-        }
+        let scheduledAtUtc: string | undefined;
+        if (!rebuildsSeriesSchedule) {
+            const scheduledDate = new Date(fixture.scheduledAtUtc);
+            if (Number.isNaN(scheduledDate.getTime())) {
+                showError("Validation Error", "Please select a valid scheduled date and time.");
+                return;
+            }
 
-        const scheduledDate = new Date(fixture.scheduledAtUtc);
-        if (Number.isNaN(scheduledDate.getTime())) {
-            showError("Validation Error", "Please select a valid scheduled date and time.");
-            return;
-        }
-
-        if (scheduledDate < new Date()) {
-            showError("Validation Error", "Scheduled date and time cannot be in the past.");
-            return;
+            if (scheduledDate <= new Date()) {
+                showError("Validation Error", "Scheduled date and time must be in the future.");
+                return;
+            }
+            scheduledAtUtc = scheduledDate.toISOString();
         }
 
         // Validate total overs only for cricket.
-        if (isCricket) {
+        if (isCricket && !rebuildsSeriesSchedule) {
             if (!fixture.totalOvers.trim()) {
                 showError("Validation Error", "Please enter total overs.");
                 return;
@@ -213,40 +243,23 @@ function FixtureForm({ onSaved }: FixtureFormProps) {
             }
         }
 
-        const payload: any = {
+        const payload = {
             homeTeamId: fixture.home,
             awayTeamId: fixture.away,
-            scheduledAtUtc: new Date(fixture.scheduledAtUtc).toISOString(),
-            totalOvers: isCricket ? fixture.totalOvers : undefined,
+            scheduledAtUtc,
+            totalOvers: isCricket && !rebuildsSeriesSchedule ? fixture.totalOvers : undefined,
             seriesId: fixture.seriesId || null, // Include seriesId, send null if "None" is selected
         };
 
         console.log("Payload before sending:", payload);
 
+        setIsSubmitting(true);
         try {
-            const response = await fetch(`${import.meta.env.VITE_API_BASE_URL || "/api"}/fixtures`, {
-                method: "POST",
-                headers: {
-                    "Content-Type": "application/json",
-                },
-                body: JSON.stringify(payload),
-            });
-
-            console.log("Response from server==================:", response.url, response.status, response.statusText);
-
-            if (!response.ok) {
-                let errorMessage = "Failed to create fixture";
-                try {
-                    const error = await response.json();
-                    errorMessage = error.detail || error.message || errorMessage;
-                } catch (e) {
-                    errorMessage = await response.text() || errorMessage;
-                }
-                showError("Error", errorMessage);
-                return;
-            }
-
-            await showSuccess("Success", "Fixture scheduled successfully!");
+            await fixtureService.createFixture(payload);
+            if (selectedSeries) await getSeries();
+            await showSuccess("Success", rebuildsSeriesSchedule
+                ? "Teams added and the series schedule rebuilt."
+                : isAddingNewSeriesTeam ? "Teams added and fixture scheduled." : "Fixture scheduled successfully!");
             onSaved();
             setFixture({
                 sport: sports.length > 0 ? sports[0].name : "",
@@ -256,8 +269,15 @@ function FixtureForm({ onSaved }: FixtureFormProps) {
                 scheduledAtUtc: "",
                 totalOvers: "",
             });
-        } catch (error) {
-            showError("Error", "Something went wrong.");
+        } catch (error: unknown) {
+            console.error("Failed to create fixture", error);
+            showError(
+                "Error",
+                (isAxiosError(error) ? error.response?.data?.detail ?? error.response?.data?.title : undefined)
+                    ?? (error instanceof Error ? error.message : "Something went wrong."),
+            );
+        } finally {
+            setIsSubmitting(false);
         }
     };
 
@@ -289,6 +309,9 @@ function FixtureForm({ onSaved }: FixtureFormProps) {
                 {/* New Series Dropdown */}
                 <div className="form-group">
                     <label htmlFor="seriesId">Series</label>
+                    {isSeriesComplete && (
+                        <p role="status">The series is complete. Its teams and schedule are locked.</p>
+                    )}
                     <select
                         id="seriesId"
                         name="seriesId"
@@ -297,8 +320,8 @@ function FixtureForm({ onSaved }: FixtureFormProps) {
                     >
                         <option value="">None</option>
                         {filteredSeries.map((s) => (
-                            <option key={s.id} value={s.id}>
-                                {s.name}
+                            <option key={s.id} value={s.id} disabled={s.bracket?.isComplete}>
+                                {s.name}{s.bracket?.isComplete ? " (Completed)" : ""}
                             </option>
                         ))}
                     </select>
@@ -318,7 +341,7 @@ function FixtureForm({ onSaved }: FixtureFormProps) {
                                 .filter(team => team.id !== fixture.away)
                                 .map(team => (
                                     <option key={team.id} value={team.id}>
-                                        {team.teamName}
+                                        {team.teamName}{selectedSeries && !selectedSeries.teams.some(member => member.teamId === team.id) ? " (new to series)" : ""}
                                     </option>
                                 ))}
                         </select>
@@ -337,7 +360,7 @@ function FixtureForm({ onSaved }: FixtureFormProps) {
                                 .filter(team => team.id !== fixture.home)
                                 .map(team => (
                                     <option key={team.id} value={team.id}>
-                                        {team.teamName}
+                                        {team.teamName}{selectedSeries && !selectedSeries.teams.some(member => member.teamId === team.id) ? " (new to series)" : ""}
                                     </option>
                                 ))}
                         </select>
@@ -345,7 +368,7 @@ function FixtureForm({ onSaved }: FixtureFormProps) {
                 </div>
 
                 {/* Conditionally render overs field only for cricket */}
-                {isCricket && (
+                {isCricket && !rebuildsSeriesSchedule && (
                     <div className="form-group overs-field">
                         <label htmlFor="totalOvers">Total Overs</label>
                         <input
@@ -361,7 +384,9 @@ function FixtureForm({ onSaved }: FixtureFormProps) {
                     </div>
                 )}
 
-                <div className="form-group">
+                {rebuildsSeriesSchedule ? (
+                    <p role="status">The new teams will be enrolled and the bracket will be rebuilt using the series dates.</p>
+                ) : <div className="form-group">
                     <label htmlFor="scheduledAtUtc">Scheduled Date & Time</label>
                     <input
                         type="datetime-local"
@@ -371,13 +396,15 @@ function FixtureForm({ onSaved }: FixtureFormProps) {
                         onChange={handleChange}
                         min={minDateTime}
                     />
-                </div>
+                </div>}
 
                 <button
                     type="submit"
                     className="submit-button"
+                    disabled={isSubmitting || isSeriesComplete}
                 >
-                    + Schedule Fixture
+                    {isSubmitting ? "Scheduling…" : rebuildsSeriesSchedule ? "+ Add Teams & Rebuild Schedule"
+                        : isAddingNewSeriesTeam ? "+ Add Teams & Schedule" : "+ Schedule Fixture"}
                 </button>
             </form>
         </div>
